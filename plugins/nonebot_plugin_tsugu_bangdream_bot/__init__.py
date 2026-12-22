@@ -1,6 +1,8 @@
 from typing import TYPE_CHECKING, Any, Set, List, Type, Tuple, Union
 
+from tarina import split_once
 from nonebot.log import logger
+from nonebot.rule import Rule
 from nonebot.adapters import Bot, Event, Message
 from nonebot.params import RegexGroup, ArgPlainText
 from nonebot import on_regex, get_driver, get_plugin_config
@@ -222,6 +224,42 @@ async def _process_if_unmatch(matcher: AlconnaMatcher, arp: Arparma) -> None:
     else:
         matcher.skip()
 
+
+class _CommandRule(Rule):
+    """Only skip plain messages whose head cannot trigger this command."""
+
+    def __init__(self, rule: Rule, command: Alconna):
+        super().__init__(*rule.checkers)
+        self.command = command
+        self.heads = tuple(prefix + command.command for prefix in command.prefixes or [""])
+
+    def _candidate(self, event: Event) -> bool:
+        if event.get_type() != "message" or self.command.meta.fuzzy_match:
+            return True
+        message = event.get_message()
+        if len(message) != 1 or not message[0].is_text() or getattr(event, "original_message", message) != message:
+            return True
+        # Use the same quoting, escaping and separators as Alconna's Argv.
+        head, rest = split_once(
+            message.extract_plain_text(), self.command.separators, not self.command.meta.keep_crlf
+        )
+        if head.startswith(self.heads):
+            return True
+        # Use Alconna's live aliases, including regex shortcuts without a prefix.
+        if not command_manager.get_shortcut(self.command):
+            return False
+        try:
+            command_manager.find_shortcut(self.command, [head, rest] if rest else [head])
+        except ValueError:
+            return False
+        return True
+
+    async def __call__(self, bot: Bot, event: Event, state, stack=None, dependency_cache=None) -> bool:
+        if not self._candidate(event):
+            return False
+        return await super().__call__(bot, event, state, stack, dependency_cache)
+
+
 # 统一的命令 build 方法
 def _build(cmd: Command, aliases: Set[str], *, priority: int = 1, block: bool = False) -> Type[AlconnaMatcher]:
     _matcher = cmd.build(
@@ -233,6 +271,7 @@ def _build(cmd: Command, aliases: Set[str], *, priority: int = 1, block: bool = 
         priority=priority,
         block=block,
     )
+    _matcher.rule = _CommandRule(_matcher.rule, _matcher.command())
     _matcher.handle()(_process_if_unmatch)
     return _matcher
 
