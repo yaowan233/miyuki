@@ -60,8 +60,8 @@ class BotLoadBalancer:
         if not bots:
             return None
         
-        # Clean up tracking for offline bots
-        online_bot_ids = set(bots.keys())
+        # A bot absent from this group may still be cooling down in another group.
+        online_bot_ids = set(get_bots())
         offline_bot_ids = set(self._global_last_reply_at.keys()) - online_bot_ids
         for bot_id in offline_bot_ids:
             self._global_last_reply_at.pop(bot_id, None)
@@ -128,7 +128,7 @@ class BotLoadBalancer:
         
         # Log cooldown status
         logger.info(
-            f"[Bot Load Balancer] All bots in cooldown - "
+            "[Bot Load Balancer] All bots in cooldown - "
             + ", ".join([
                 f"{bot_id}: {(current_time - last_reply).total_seconds():.1f}s ago"
                 for bot_id, last_reply in bot_last_reply.items()

@@ -8,10 +8,14 @@ before the event reaches matchers.
 import asyncio
 import functools
 import time
+from contextvars import ContextVar
+from copy import copy
+from dataclasses import dataclass
 from typing import Any
 
 from nonebot import get_bots, get_driver, get_plugin_config, logger
 from nonebot.adapters import Bot, Event
+from nonebot.exception import ActionFailed, AdapterException
 
 from .balancer import get_balancer
 from .config import Config, ScopedConfig
@@ -26,12 +30,19 @@ def _get_config() -> ScopedConfig:
     return _config
 
 
+@dataclass(frozen=True)
+class _Delivery:
+    origin: str
+    session: str | None
+    # Only accounts that received this command can safely quote it.
+    message_ids: dict[str, int | str | None]
+
+
 class BotEventInterceptor:
     """Event dispatch interceptor for session-level load balancing."""
 
     def __init__(self):
         self._original_handle_event_methods: dict[type[Bot], Any] = {}
-        self._original_send_methods: dict[type[Bot], Any] = {}
         self._original_call_api_methods: dict[type[Bot], Any] = {}
         self._patched = False
         self._event_pair_lock = asyncio.Lock()
@@ -39,10 +50,7 @@ class BotEventInterceptor:
         self._resolved_events: dict[str, float] = {}
         self._event_pair_wait = 0.05
         self._resolved_event_ttl = 0.5
-        self._current_event_context: dict[str, list[Event]] = {}  # Stack per bot for concurrent events
-        self._send_dedup_lock = asyncio.Lock()
-        self._pending_sends: dict[str, str] = {}  # Maps send_key -> bot_id that will send
-        self._send_wait = 0.05  # Wait time for send deduplication
+        self._delivery: ContextVar[_Delivery | None] = ContextVar("bot_delivery", default=None)
         
         # Get COMMAND_START from NoneBot config
         try:
@@ -52,35 +60,6 @@ class BotEventInterceptor:
         except Exception as e:
             logger.warning(f"[Bot Load Balancer] Failed to get COMMAND_START, using default: {e}")
             self._command_start = {"/"}
-
-    async def _should_send(self, bot_id: str, session_id: str, message_preview: str) -> bool:
-        """
-        Deduplicate send requests from multiple bots for the same logical response.
-        Returns True if this bot should send, False if another bot is already sending.
-        """
-        send_key = f"{session_id}:{message_preview[:50]}"  # Use session + message preview as key
-        
-        async with self._send_dedup_lock:
-            if send_key in self._pending_sends:
-                assigned_bot = self._pending_sends[send_key]
-                if assigned_bot != bot_id:
-                    logger.debug(
-                        f"[Bot Load Balancer] Bot {bot_id} skipping send - {assigned_bot} is already sending"
-                    )
-                    return False
-                return True
-            
-            # First bot to request, assign it
-            self._pending_sends[send_key] = bot_id
-            
-            # Schedule cleanup after a short delay
-            async def cleanup():
-                await asyncio.sleep(self._send_wait * 2)
-                async with self._send_dedup_lock:
-                    self._pending_sends.pop(send_key, None)
-            
-            asyncio.create_task(cleanup())
-            return True
 
     def _is_at_bot(self, event: Event, bot_id: str) -> bool:
         """Check if this event is @mentioning a specific bot."""
@@ -162,30 +141,36 @@ class BotEventInterceptor:
             if pending is None:
                 return
 
-            self._resolved_events[event_key] = time.monotonic() + self._resolved_event_ttl
+            config = _get_config()
+            primary = config.primary_bot_id_list if config.balance_mode == "send" else []
+            arrivals: dict[str, tuple[Bot, Event, float]] = pending["arrivals"]
+            handlers = {
+                key: bot for key, (bot, _, _) in arrivals.items()
+                if not primary or key in primary
+            }
+            # A secondary arriving alone must not suppress a late primary.
+            if handlers:
+                self._resolved_events[event_key] = time.monotonic() + self._resolved_event_ttl
 
         session_id = pending["session_id"]
-        arrivals: dict[str, tuple[Bot, Event, float]] = pending["arrivals"]
-        waiters: dict[str, asyncio.Future[str | None]] = pending["waiters"]
+        waiters = pending["waiters"]
 
         selected_bot_id: str | None = None
-        if arrivals:
+        if handlers:
             arrival_times = {bot_id: arrived_at for bot_id, (_, _, arrived_at) in arrivals.items()}
             first_arrival_bot_id = min(arrival_times, key=arrival_times.get)
             first_arrival_at = arrival_times[first_arrival_bot_id]
             lag_ms = int((max(arrival_times.values()) - first_arrival_at) * 1000)
 
-            if len(arrivals) == 1 or not session_id:
-                selected_bot_id = next(iter(arrivals))
+            if len(handlers) == 1 or not session_id:
+                selected_bot_id = next(iter(handlers))
             else:
                 try:
                     balancer = get_balancer()
                     # In send mode, use sticky session for event handling to maintain game state
                     selected_bot = await balancer.select_bot(
                         session_id,
-                        candidate_bots={
-                            bot_id: bot for bot_id, (bot, _, _) in arrivals.items()
-                        },
+                        candidate_bots=handlers,
                         sticky=True,  # Always use sticky for event handling in send mode
                     )
                     if selected_bot is not None:
@@ -196,10 +181,10 @@ class BotEventInterceptor:
                     )
 
             if selected_bot_id is None:
-                selected_bot_id = next(iter(arrivals))
+                selected_bot_id = next(iter(handlers))
 
             logger.info(
-                f"[Bot Load Balancer] Paired event key {event_key} with {len(arrivals)} "
+                f"[Bot Load Balancer] Paired event for session {session_id} with {len(arrivals)} "
                 f"arrival(s), lag={lag_ms}ms, selected={selected_bot_id} (sticky=true)"
             )
 
@@ -209,16 +194,20 @@ class BotEventInterceptor:
                     f"{selected_bot_id} for session {session_id}"
                 )
 
+        message_ids = {
+            bot_id: getattr(event, "message_id", None)
+            for bot_id, (_, event, _) in arrivals.items()
+        }
         for bot_id, waiter in waiters.items():
             if waiter.done():
                 continue
-            waiter.set_result(bot_id if bot_id == selected_bot_id else None)
+            waiter.set_result(message_ids if bot_id == selected_bot_id else None)
 
-    async def _pair_event(self, bot: Bot, event: Event) -> str | None:
+    async def _pair_event(self, bot: Bot, event: Event) -> dict[str, int | str | None] | None:
         """Wait briefly for duplicate deliveries, then pick one bot-owned event."""
         event_key = self._get_event_key(event)
         if not event_key:
-            return bot.self_id
+            return {bot.self_id: getattr(event, "message_id", None)}
 
         async with self._event_pair_lock:
             now = time.monotonic()
@@ -243,8 +232,11 @@ class BotEventInterceptor:
                 }
                 self._pending_events[event_key] = pending
 
+            if bot.self_id in pending["waiters"]:
+                return None
+
             loop = asyncio.get_running_loop()
-            waiter: asyncio.Future[str | None] = loop.create_future()
+            waiter = loop.create_future()
             pending["arrivals"][bot.self_id] = (bot, event, time.monotonic())
             pending["waiters"][bot.self_id] = waiter
 
@@ -266,13 +258,173 @@ class BotEventInterceptor:
             logger.debug(f"[Bot Load Balancer] Failed to record assignment: {e}")
             return False
 
-    async def _release_assignment(self, bot_id: str, session_id: str):
-        """Release the active task slot after an event finishes."""
+    async def _dispatch(self, handle_event, bot: Bot, event: Event):
+        config = _get_config()
+        session = self._get_session_id(event)
+        pair = False
+        if config.balance_mode == "send" and session:
+            primary = config.primary_bot_id_list
+            mentioned = self._is_at_bot(event, bot.self_id)
+            if not mentioned and any(
+                self._is_at_bot(event, other) for other in get_bots() if other != bot.self_id
+            ):
+                return None
+
+            raw = getattr(event, "raw_message", None) or str(getattr(event, "message", ""))
+            stripped = raw.strip()
+            prefix = next((p for p in self._command_start if stripped.startswith(p)), None)
+            if prefix is not None and not mentioned:
+                content = stripped[len(prefix):].lstrip()
+                skip = any(
+                    content.startswith(cmd) or stripped.startswith(cmd)
+                    for cmd in config.skip_balance_commands
+                )
+                pair = not skip and self._should_balance(event)
+            if not pair and primary and bot.self_id not in primary:
+                return None
+        elif config.balance_mode != "send":
+            pair = self._should_balance(event)
+
+        if pair:
+            message_ids = await self._pair_event(bot, event)
+            if message_ids is None:
+                return None
+        else:
+            message_ids = {bot.self_id: getattr(event, "message_id", None)}
+
+        token = self._delivery.set(_Delivery(bot.self_id, session, message_ids))
         try:
-            balancer = get_balancer()
-            await balancer.release_assignment(bot_id, session_id)
-        except Exception as e:
-            logger.debug(f"[Bot Load Balancer] Failed to release assignment: {e}")
+            return await handle_event(bot, event)
+        finally:
+            self._delivery.reset(token)
+
+    @staticmethod
+    def _message_for_sender(message, source_id, target_id):
+        """Return None if a different account cannot safely send this message."""
+        if isinstance(message, str):
+            return None if "[CQ:reply" in message or "[CQ:forward" in message else message
+
+        segments = message if isinstance(message, list) else [message]
+        result = message
+        for index, segment in enumerate(segments):
+            is_dict = isinstance(segment, dict)
+            kind = segment.get("type") if is_dict else getattr(segment, "type", None)
+            if kind in (None, "node", "forward"):
+                return None
+            if kind != "reply":
+                continue
+            payload = segment.get("data") if is_dict else segment.data
+            if (
+                source_id is None or target_id is None
+                or not isinstance(payload, dict)
+                or str(payload.get("id")) != str(source_id)
+            ):
+                return None
+            if str(source_id) == str(target_id):
+                continue
+
+            # Preserve the original reply for the caller and any explicit rejection fallback.
+            new_id = str(target_id) if isinstance(payload["id"], str) else target_id
+            new_data = {**payload, "id": new_id}
+            if is_dict:
+                replacement = {**segment, "data": new_data}
+            else:
+                replacement = copy(segment)
+                replacement.data = new_data
+            if segments is not message:
+                return replacement
+            if result is message:
+                result = copy(message)
+            result[index] = replacement
+        return result
+
+    async def _select_sender(self, bot: Bot, session: str, message):
+        delivery = self._delivery.get()
+        if delivery and (delivery.origin != bot.self_id or delivery.session != session):
+            return bot, message
+
+        online = get_bots()
+        candidates = {
+            key: other for key, other in online.items()
+            if type(other) is type(bot)
+            and (delivery is None or key in delivery.message_ids)
+        }
+        if len(candidates) < 2 or candidates.get(bot.self_id) is not bot:
+            return bot, message
+
+        if delivery is None:
+            # A scheduled send has no incoming event to prove group membership.
+            async def in_group(other: Bot) -> bool:
+                try:
+                    groups = await other.get_group_list()
+                    return any(str(group["group_id"]) == session for group in groups)
+                except (AdapterException, OSError, asyncio.TimeoutError, AttributeError, KeyError, TypeError):
+                    return False
+
+            verified = await asyncio.gather(*(in_group(other) for other in candidates.values()))
+            candidates = {
+                key: other for (key, other), ok in zip(candidates.items(), verified, strict=True) if ok
+            }
+            if not candidates:
+                return bot, message
+
+        selected = await get_balancer().select_bot(
+            session, candidate_bots=candidates, sticky=_get_config().sticky_session
+        )
+        if (
+            not selected or selected is bot
+            or candidates.get(selected.self_id) is not selected
+            or get_bots().get(selected.self_id) is not selected
+        ):
+            return bot, message
+
+        ids = delivery.message_ids if delivery else {}
+        outgoing = self._message_for_sender(message, ids.get(bot.self_id), ids.get(selected.self_id))
+        if outgoing is None:
+            return bot, message
+        return selected, outgoing
+
+    async def _send_group(self, call_api, bot: Bot, api: str, data: dict):
+        session = str(data["group_id"])
+        started = time.monotonic()
+        sender, outgoing = bot, data.get("message")
+        if _get_config().balance_mode == "send":
+            try:
+                sender, outgoing = await self._select_sender(bot, session, outgoing)
+            except (AdapterException, OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                logger.warning(f"[Bot Load Balancer] Selection failed: {type(exc).__name__}")
+
+        selected_at = time.monotonic()
+        await self._record_assignment(sender.self_id, session)
+        segments = outgoing if isinstance(outgoing, list) else [outgoing]
+        has_image = any(
+            (s.get("type") if isinstance(s, dict) else getattr(s, "type", None)) == "image"
+            for s in segments
+        )
+        retry = False
+        try:
+            if sender is bot:
+                return await call_api(bot, api, **data)
+            logger.info(
+                f"[Bot Load Balancer] Switching {api}: {bot.self_id} → {sender.self_id} for session {session}"
+            )
+            try:
+                return await call_api(sender, api, **{**data, "message": outgoing})
+            except ActionFailed as exc:
+                # LLBot can report a missing self-echo after QQ accepted the message.
+                reason = str(exc).lower()
+                if any(key in reason for key in ("timeout", "timed out", "超时", "waitforselfecho")):
+                    raise
+                retry = True
+                logger.warning(f"[Bot Load Balancer] {api} rejected, retrying with original bot")
+                await self._record_assignment(bot.self_id, session)
+                return await call_api(bot, api, **data)
+        finally:
+            logger.info(
+                f"[Bot Load Balancer] {api} select_ms={(selected_at - started) * 1000:.1f} "
+                f"api_ms={(time.monotonic() - selected_at) * 1000:.1f} "
+                f"image={has_image} switched={sender is not bot} retry={retry}"
+            )
 
     def patch_handle_event(self):
         """Patch connected bot classes' event entrypoints and send methods."""
@@ -292,143 +444,7 @@ class BotEventInterceptor:
                     event: Event,
                     __original_handle_event=original_handle_event,
                 ):
-                    # In 'send' mode, deduplicate events but allow @bot, skip_balance_commands, and normal chat
-                    if _get_config().balance_mode == "send":
-                        # Private messages must stay on the bot that received them.
-                        # Keep the context so private replies also bypass send-time balancing.
-                        if not self._get_session_id(event):
-                            self._current_event_context.setdefault(bot_self.self_id, []).append(event)
-                            try:
-                                return await __original_handle_event(bot_self, event)
-                            finally:
-                                stack = self._current_event_context.get(bot_self.self_id)
-                                if stack:
-                                    stack.pop()
-                                    if not stack:
-                                        del self._current_event_context[bot_self.self_id]
-
-                        primary_bot_ids = _get_config().primary_bot_id_list
-                        # If no primary bots configured, all bots can handle events
-                        if primary_bot_ids and bot_self.self_id not in primary_bot_ids:
-                            # Not a primary bot, skip this event
-                            return None
-
-                        # Check if this event specifically @mentions this bot
-                        is_at_this_bot = self._is_at_bot(event, bot_self.self_id)
-                        
-                        # If another bot was @mentioned, skip this event entirely
-                        if not is_at_this_bot:
-                            for bot_id in get_bots():
-                                if bot_id != bot_self.self_id and self._is_at_bot(event, bot_id):
-                                    logger.debug(
-                                        f"[Bot Load Balancer] Bot {bot_self.self_id} skipping - other bot was @mentioned"
-                                    )
-                                    return None
-
-                        # Check if message is a command (starts with COMMAND_START)
-                        is_command = False
-                        is_skip_command = False
-                        try:
-                            raw_message = getattr(event, "raw_message", None) or str(
-                                getattr(event, "message", "")
-                            )
-                            stripped = raw_message.strip()
-                            
-                            # Check if it's a command (starts with COMMAND_START prefix)
-                            for prefix in self._command_start:
-                                if stripped.startswith(prefix):
-                                    is_command = True
-                                    break
-                            
-                            # Check if it's a skip_balance command (with or without prefix)
-                            content = stripped
-                            for prefix in self._command_start:
-                                if stripped.startswith(prefix):
-                                    content = stripped[len(prefix):].lstrip()
-                                    break
-                            
-                            for skip_cmd in _get_config().skip_balance_commands:
-                                if content.startswith(skip_cmd) or content == skip_cmd or stripped == skip_cmd or stripped.startswith(skip_cmd):
-                                    is_skip_command = True
-                                    logger.debug(
-                                        f"[Bot Load Balancer] Message matches skip_balance_commands: {skip_cmd}"
-                                    )
-                                    break
-                        except Exception:
-                            pass
-                        
-                        # Deduplicate only for:
-                        # 1. Commands (starts with /, !)
-                        # 2. Not @mentioned this bot
-                        # 3. Not a skip_balance command
-                        should_deduplicate = is_command and not is_at_this_bot and not is_skip_command
-                        
-                        if self._should_balance(event) and should_deduplicate:
-                            selected_bot_id = await self._pair_event(bot_self, event)
-                            if selected_bot_id is None:
-                                logger.debug(
-                                    f"[Bot Load Balancer] Bot {bot_self.self_id} skipped duplicate command"
-                                )
-                                return None
-                            
-                            if selected_bot_id and selected_bot_id != bot_self.self_id:
-                                logger.debug(
-                                    f"[Bot Load Balancer] Bot {bot_self.self_id} deferred to {selected_bot_id}"
-                                )
-                                return None
-                        
-                        if is_at_this_bot:
-                            logger.info(
-                                f"[Bot Load Balancer] Bot {bot_self.self_id} handling event (was @mentioned)"
-                            )
-                        elif is_skip_command:
-                            logger.info(
-                                f"[Bot Load Balancer] Bot {bot_self.self_id} handling event (skip_balance command, no dedup)"
-                            )
-                        elif not is_command:
-                            logger.debug(
-                                f"[Bot Load Balancer] Bot {bot_self.self_id} handling normal chat (no dedup)"
-                            )
-                        
-                        # Push event onto stack (supports concurrent events)
-                        self._current_event_context.setdefault(bot_self.self_id, []).append(event)
-                        try:
-                            return await __original_handle_event(bot_self, event)
-                        finally:
-                            stack = self._current_event_context.get(bot_self.self_id)
-                            if stack:
-                                stack.pop()
-                                if not stack:
-                                    del self._current_event_context[bot_self.self_id]
-                    
-                    # Original 'event' mode logic
-                    if not self._should_balance(event):
-                        return await __original_handle_event(bot_self, event)
-
-                    selected_bot_id = await self._pair_event(bot_self, event)
-                    if selected_bot_id is None:
-                        logger.info(
-                            "[Bot Load Balancer] Skipped duplicate event delivery for "
-                            f"session {self._get_session_id(event)} "
-                            f"key {self._get_event_key(event)}"
-                        )
-                        return None
-
-                    if selected_bot_id and selected_bot_id != bot_self.self_id:
-                        return None
-
-                    # Push event onto stack (supports concurrent events)
-                    self._current_event_context.setdefault(bot_self.self_id, []).append(event)
-                    
-                    try:
-                        return await __original_handle_event(bot_self, event)
-                    finally:
-                        # Clean up event context
-                        stack = self._current_event_context.get(bot_self.self_id)
-                        if stack:
-                            stack.pop()
-                            if not stack:
-                                del self._current_event_context[bot_self.self_id]
+                    return await self._dispatch(__original_handle_event, bot_self, event)
 
                 bot_class.handle_event = intercepted_handle_event
                 patched_classes += 1
@@ -436,34 +452,10 @@ class BotEventInterceptor:
                     f"[Bot Load Balancer] Patched {bot_class.__module__}.{bot_class.__name__}.handle_event"
                 )
             
-            # Patch send method (only for logging, actual switching in call_api)
-            if bot_class not in self._original_send_methods:
-                original_send = bot_class.send
-                self._original_send_methods[bot_class] = original_send
-                interceptor_self = self  # Capture self reference
-                
-                @functools.wraps(original_send)
-                async def intercepted_send(
-                    bot_self: Bot,
-                    event: Event,
-                    message,
-                    __original_send=original_send,
-                    **kwargs
-                ):
-                    # In 'send' mode, don't do anything here - switching happens in call_api
-                    # Just pass through to original send which will call call_api
-                    return await __original_send(bot_self, event, message, **kwargs)
-                
-                bot_class.send = intercepted_send
-                logger.info(
-                    f"[Bot Load Balancer] Patched {bot_class.__module__}.{bot_class.__name__}.send"
-                )
-            
             # Patch call_api method to catch direct API calls
             if bot_class not in self._original_call_api_methods:
                 original_call_api = bot_class.call_api
                 self._original_call_api_methods[bot_class] = original_call_api
-                interceptor_self = self  # Capture self reference
                 
                 @functools.wraps(original_call_api)
                 async def intercepted_call_api(
@@ -472,106 +464,14 @@ class BotEventInterceptor:
                     __original_call_api=original_call_api,
                     **data
                 ):
-                    # Check if this is a send message API
-                    if api in ["send_msg", "send_group_msg", "send_private_msg"]:
-                        # Try to get session from current event context or API data
-                        session_id = None
-                        group_id = None
-                        
-                        if bot_self.self_id in interceptor_self._current_event_context:
-                            event_stack = interceptor_self._current_event_context[bot_self.self_id]
-                            if event_stack:
-                                event = event_stack[-1]
-                                session_id = interceptor_self._get_session_id(event)
-                                if hasattr(event, "group_id"):
-                                    group_id = event.group_id
-                        elif "group_id" in data:
-                            session_id = str(data["group_id"])
-                            group_id = data["group_id"]
-                        elif "user_id" in data:
-                            session_id = str(data["user_id"])
-                        
-                        # In 'send' mode, select a different bot to actually send
-                        if _get_config().balance_mode == "send" and session_id:
-                            try:
-                                # Filter bots: only those in the target group (if it's a group message)
-                                # or those who have the user as friend (if it's a private message)
-                                all_bots = get_bots()
-                                candidate_bots = all_bots
-                                
-                                if group_id is not None:
-                                    # Check which bots are actually in this group
-                                    bots_in_group = {}
-                                    for bot_id, bot in all_bots.items():
-                                        try:
-                                            # Try to get group member list to verify bot is in group
-                                            await bot.get_group_member_list(group_id=group_id)
-                                            bots_in_group[bot_id] = bot
-                                        except Exception:
-                                            # Bot not in group or no permission
-                                            logger.debug(
-                                                f"[Bot Load Balancer] Bot {bot_id} not in group {group_id}"
-                                            )
-                                    
-                                    if bots_in_group:
-                                        candidate_bots = bots_in_group
-                                        logger.debug(
-                                            f"[Bot Load Balancer] Found {len(bots_in_group)} bots in group {group_id}: {list(bots_in_group.keys())}"
-                                        )
-                                else:
-                                    # Private message - only use the bot that received the message
-                                    # to avoid sending from a bot the user hasn't befriended
-                                    candidate_bots = {bot_self.self_id: bot_self}
-                                    logger.debug(
-                                        f"[Bot Load Balancer] Private message - using receiving bot {bot_self.self_id}"
-                                    )
-                                
-                                balancer = get_balancer()
-                                selected_bot = await balancer.select_bot(
-                                    session_id,
-                                    candidate_bots=candidate_bots,
-                                    sticky=_get_config().sticky_session,
-                                )
-                                
-                                logger.info(
-                                    f"[Bot Load Balancer] API {api}: current={bot_self.self_id}, selected={selected_bot.self_id if selected_bot else None}"
-                                )
-                                
-                                if selected_bot and selected_bot.self_id != bot_self.self_id:
-                                    # Verify selected bot is still online
-                                    online_bots = get_bots()
-                                    if selected_bot.self_id not in online_bots:
-                                        logger.warning(
-                                            f"[Bot Load Balancer] Selected bot {selected_bot.self_id} is offline, using current bot {bot_self.self_id}"
-                                        )
-                                        # Record for current bot instead
-                                        if session_id:
-                                            await interceptor_self._record_assignment(bot_self.self_id, session_id)
-                                    else:
-                                        logger.info(
-                                            f"[Bot Load Balancer] Switching {api}: {bot_self.self_id} → {selected_bot.self_id} for session {session_id}"
-                                        )
-                                        # Record assignment for the bot that actually sends
-                                        await interceptor_self._record_assignment(selected_bot.self_id, session_id)
-                                        # Get original call_api method for the selected bot
-                                        selected_bot_class = type(selected_bot)
-                                        original_call_api_method = interceptor_self._original_call_api_methods.get(selected_bot_class, selected_bot.call_api)
-                                        # Use the selected bot's ORIGINAL call_api to avoid recursion
-                                        return await original_call_api_method(selected_bot, api, **data)
-                                
-                            except Exception as e:
-                                logger.warning(
-                                    f"[Bot Load Balancer] Failed to switch bot for {api}: {e}, using original bot"
-                                )
-                        
-                        if session_id:
-                            logger.info(
-                                f"[Bot Load Balancer] Bot {bot_self.self_id} calling {api} to session {session_id}"
-                            )
-                            await interceptor_self._record_assignment(bot_self.self_id, session_id)
-                    
+                    if (
+                        api in ("send_msg", "send_group_msg")
+                        and data.get("message_type") != "private"
+                        and data.get("group_id") is not None
+                    ):
+                        return await self._send_group(__original_call_api, bot_self, api, data)
                     return await __original_call_api(bot_self, api, **data)
-                
+
                 bot_class.call_api = intercepted_call_api
                 logger.info(
                     f"[Bot Load Balancer] Patched {bot_class.__module__}.{bot_class.__name__}.call_api"
@@ -593,14 +493,10 @@ class BotEventInterceptor:
         for bot_class, original_handle_event in self._original_handle_event_methods.items():
             bot_class.handle_event = original_handle_event
         
-        for bot_class, original_send in self._original_send_methods.items():
-            bot_class.send = original_send
-        
         for bot_class, original_call_api in self._original_call_api_methods.items():
             bot_class.call_api = original_call_api
 
         self._original_handle_event_methods.clear()
-        self._original_send_methods.clear()
         self._original_call_api_methods.clear()
         self._patched = False
         logger.info("[Bot Load Balancer] Restored bot event dispatch and send methods")
